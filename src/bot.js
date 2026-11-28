@@ -38,6 +38,7 @@ const client = new Client({
     remotePath: "https://raw.githubusercontent.com/wppconnect-team/wa-version/main/html/{version}.html",
     strict: false,
   },
+  userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
   authTimeoutMs: 90000,
 });
 
