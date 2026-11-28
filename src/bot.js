@@ -1,12 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import pkg from "whatsapp-web.js";
+import makeWASocket, { DisconnectReason, fetchLatestBaileysVersion, useMultiFileAuthState } from "@whiskeysockets/baileys";
+import pino from "pino";
 import qrcode from "qrcode-terminal";
 import { caricaConfig, caricaFamiglia, oggiNelFuso, chiaveData, compleanniDel } from "./famiglia.js";
 import { generaMessaggio } from "./messaggio.js";
 
-const { Client, LocalAuth } = pkg;
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const fileStato = path.join(root, "data", "stato.json");
 const soloGruppi = process.argv.includes("--gruppi");
@@ -16,102 +16,91 @@ const leggiStato = () => (fs.existsSync(fileStato) ? JSON.parse(fs.readFileSync(
 const scriviStato = (s) => fs.writeFileSync(fileStato, JSON.stringify(s, null, 2));
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 
-const client = new Client({
-  authStrategy: new LocalAuth({ dataPath: path.join(root, ".wwebjs_auth") }),
-  puppeteer: {
-    headless: true,
-    protocolTimeout: 300_000,
-    args: [
-      "--no-sandbox",
-      "--disable-setuid-sandbox",
-      "--disable-dev-shm-usage",
-      "--disable-accelerated-2d-canvas",
-      "--disable-gpu",
-      "--disable-background-timer-throttling",
-      "--disable-backgrounding-occluded-windows",
-      "--disable-renderer-backgrounding",
-    ],
-    ...(process.env.PUPPETEER_EXECUTABLE_PATH ? { executablePath: process.env.PUPPETEER_EXECUTABLE_PATH } : {}),
-  },
-  webVersionCache: {
-    type: "remote",
-    remotePath: "https://raw.githubusercontent.com/wppconnect-team/wa-version/main/html/{version}.html",
-    strict: false,
-  },
-  userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-  authTimeoutMs: 90000,
-});
-
+let sock = null;
 let gruppoId = null;
-const approvatoreId = `${config.approvatore}@c.us`;
+let timerTick = null;
+const approvatoreId = `${config.approvatore}@s.whatsapp.net`;
 
-client.on("qr", (qr) => {
-  const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${encodeURIComponent(qr)}`;
-  log("\n" + "=".repeat(60));
-  log("📱 LINK DIRETTO PER SCANSIONARE IL QR CODE:");
-  log(qrUrl);
-  log("👉 Apri il link sopra nel browser: comparirà un'immagine QR perfetta da inquadrare!");
-  log("=".repeat(60) + "\n");
-  qrcode.generate(qr, { small: true });
-});
-client.on("auth_failure", (m) => log("Autenticazione fallita:", m));
-client.on("disconnected", (r) => { log("Disconnesso:", r); process.exit(1); }); // launchd lo riavvia
+async function avvia() {
+  const { state, saveCreds } = await useMultiFileAuthState(path.join(root, "baileys_auth"));
+  const { version } = await fetchLatestBaileysVersion();
 
-client.on("ready", async () => {
-  const gruppi = (await client.getChats()).filter((c) => c.isGroup);
-  if (soloGruppi) {
-    log("Gruppi visibili da questo numero:\n" + gruppi.map((g) => `  - "${g.name}"`).join("\n"));
-    process.exit(0);
-  }
-  const g = gruppi.find((c) => c.name === config.gruppo);
-  if (!g) {
-    log(`Gruppo "${config.gruppo}" non trovato. Il numero del bot deve essere membro del gruppo. Gruppi visibili: ${gruppi.map((x) => `"${x.name}"`).join(", ") || "nessuno"}`);
-    process.exit(1);
-  }
-  gruppoId = g.id._serialized;
-  log(`Pronto. Gruppo: "${g.name}". Modalità: ${config.modalita}. Invio alle ${config.ora} (${config.fusoOrario}).`);
-  await tick();
-  setInterval(tick, 60_000);
-  setInterval(controllaSalute, 30 * 60_000);
-});
+  sock = makeWASocket({
+    version,
+    auth: state,
+    logger: pino({ level: "silent" }),
+    browser: ["Ubuntu", "Chrome", "131.0.0"],
+  });
 
-function esciSeBloccato(err) {
-  const msg = err?.message ?? String(err);
-  if (/timed out|ProtocolError|Target closed|Session closed|Execution context/i.test(msg)) {
-    log("Chromium/WhatsApp Web non risponde, riavvio processo:", msg);
-    process.exit(1);
-  }
-}
+  sock.ev.on("creds.update", saveCreds);
 
-async function controllaSalute() {
-  if (occupato || !gruppoId) return;
-  try {
-    await Promise.race([
-      client.getState(),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("health check timed out")), 20_000)),
-    ]);
-  } catch (e) {
-    esciSeBloccato(e);
-  }
+  sock.ev.on("connection.update", async ({ connection, lastDisconnect, qr }) => {
+    if (qr) {
+      const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${encodeURIComponent(qr)}`;
+      log("\n" + "=".repeat(60));
+      log("📱 LINK DIRETTO PER SCANSIONARE IL QR CODE:");
+      log(qrUrl);
+      log("👉 Apri il link sopra nel browser per scansionare!");
+      log("=".repeat(60) + "\n");
+      qrcode.generate(qr, { small: true });
+    }
+
+    if (connection === "close") {
+      const code = lastDisconnect?.error?.output?.statusCode;
+      if (code === DisconnectReason.loggedOut) {
+        log("Disconnesso (LOGOUT).");
+        process.exit(1);
+      }
+      log(`Connessione chiusa (${code ?? "sconosciuto"}), riconnessione tra 5s...`);
+      setTimeout(avvia, 5_000);
+    }
+
+    if (connection === "open") {
+      try {
+        const gruppiMap = await sock.groupFetchAllParticipating();
+        const gruppi = Object.values(gruppiMap);
+        if (soloGruppi) {
+          log("Gruppi visibili da questo numero:\n" + gruppi.map((g) => `  - "${g.subject}"`).join("\n"));
+          process.exit(0);
+        }
+        const g = gruppi.find((c) => c.subject === config.gruppo);
+        if (!g) {
+          log(`Gruppo "${config.gruppo}" non trovato. Gruppi visibili: ${gruppi.map((x) => `"${x.subject}"`).join(", ") || "nessuno"}`);
+          process.exit(1);
+        }
+        gruppoId = g.id;
+        log(`Pronto. Gruppo: "${g.subject}". Modalità: ${config.modalita}. Invio alle ${config.ora} (${config.fusoOrario}).`);
+        await tick();
+        if (!timerTick) timerTick = setInterval(tick, 60_000);
+      } catch (e) {
+        log("Errore inizializzazione gruppi:", e.message);
+        process.exit(1);
+      }
+    }
+  });
+
+  sock.ev.on("messages.upsert", async ({ messages, type }) => {
+    if (type !== "notify") return;
+    for (const msg of messages) {
+      await gestisciMessaggio(msg);
+    }
+  });
 }
 
 // ---------- invio ----------
 
 async function inviaAlGruppo(p, testo) {
-  const opzioni = {};
+  const payload = { text: testo };
   if (p.telefono) {
-    testo = `@${p.telefono} ${testo}`;
-    opzioni.mentions = [`${p.telefono}@c.us`];
+    payload.text = `@${p.telefono} ${testo}`;
+    payload.mentions = [`${p.telefono}@s.whatsapp.net`];
   }
-  await client.sendMessage(gruppoId, testo, opzioni);
+  await sock.sendMessage(gruppoId, payload);
   log(`Inviato nel gruppo: ${p.id}`);
 }
 
 const avvisa = (testo) =>
-  client.sendMessage(approvatoreId, testo).catch((e) => {
-    log("Impossibile scrivere all'approvatore:", e.message);
-    esciSeBloccato(e);
-  });
+  sock.sendMessage(approvatoreId, { text: testo }).catch((e) => log("Impossibile scrivere all'approvatore:", e.message));
 
 function anteprima(n, p, voce, totale) {
   const rif = totale > 1 ? ` ${n}` : "";
@@ -119,7 +108,7 @@ function anteprima(n, p, voce, totale) {
   return `🎂 *Compleanno di oggi: ${p.nome}* (${p.id})\n\n${avviso}${voce.testo}\n\n` +
     `Rispondi:\n• *ok${rif}* → invia nel gruppo\n• *rigenera${rif}* [indicazione] → nuova versione\n` +
     `• *testo${rif}:* <tuo testo> → invia il tuo testo\n• *salta${rif}* → non inviare\n` +
-    `Senza risposta entro le ${config.scadenzaApprovazione}: ${config.seNessunaRisposta === "invia" ? "invio automatico" : "non invio"}.`;
+    `Senza risposta entro le ${config.scadenzaApprovazione}: ${config.seNessunaRisposta === "invia" ? "invio automatico" : "non inviare"}.`;
 }
 
 // ---------- ciclo giornaliero ----------
@@ -129,7 +118,7 @@ const oraCorrente = () =>
 
 let occupato = false;
 async function tick() {
-  if (occupato || !gruppoId) return;
+  if (occupato || !gruppoId || !sock) return;
   occupato = true;
   try {
     const oggi = oggiNelFuso(config.fusoOrario);
@@ -144,11 +133,10 @@ async function tick() {
       log(`Compleanni di ${chiave}: ${festeggiati.map((p) => p.id).join(", ") || "nessuno"}`);
 
       for (const p of festeggiati) {
-        if (stato[chiave].voci[p.id]) continue; // già gestito prima di un riavvio
+        if (stato[chiave].voci[p.id]) continue;
         const { testo, fonte } = await generaMessaggio(p, famiglia, oggi, config, { altriOggi: festeggiati.filter((x) => x !== p) });
         const voce = { testo, fonte, stato: "in_attesa" };
         stato[chiave].voci[p.id] = voce;
-        // Il proprio compleanno non passa dall'approvazione (sarebbe una sorpresa rovinata); i defunti sì, sempre.
         const diretto = !p.defunto && (config.modalita === "diretto" || p.io);
         if (diretto) {
           await inviaAlGruppo(p, testo);
@@ -181,7 +169,6 @@ async function tick() {
     }
   } catch (e) {
     log("Errore nel ciclo:", e);
-    esciSeBloccato(e);
   } finally {
     occupato = false;
   }
@@ -202,31 +189,31 @@ async function daApprovatore(msg) {
   const target = norm(config.approvatore);
   if (!target) return false;
 
-  if (norm(msg.from).includes(target)) return true;
-  if (norm(msg.author).includes(target)) return true;
+  const candidati = [msg.key.remoteJid, msg.key.remoteJidAlt, msg.key.participant, msg.key.participantAlt];
+  if (candidati.some((c) => norm(c).includes(target))) return true;
 
   try {
-    const contact = await msg.getContact();
-    if (norm(contact?.id?.user).includes(target) || norm(contact?.number).includes(target)) return true;
-  } catch {}
-
-  try {
-    const chat = await msg.getChat();
-    if (norm(chat?.id?.user).includes(target) || norm(chat?.id?._serialized).includes(target)) return true;
+    const pn = await sock.signalRepository?.lidMapping?.getPNForLID?.(msg.key.remoteJid);
+    if (norm(pn).includes(target)) return true;
   } catch {}
 
   return false;
 }
 
-client.on("message", async (msg) => {
-  log(`[messaggio ricevuto] da: ${msg.from}, autore: ${msg.author || "n/a"}, testo: "${msg.body}"`);
-  if (!gruppoId || msg.from.endsWith("@g.us")) return;
+async function gestisciMessaggio(msg) {
+  if (!gruppoId || !msg.message || msg.key.fromMe) return;
+  const from = msg.key.remoteJid || "";
+  if (from.endsWith("@g.us") || from === "status@broadcast") return;
 
+  const body = (msg.message.conversation || msg.message.extendedTextMessage?.text || "").trim();
+  if (!body) return;
+
+  log(`[messaggio ricevuto] da: ${from}, alt: ${msg.key.remoteJidAlt || "n/a"}, testo: "${body}"`);
   const autorizzato = await daApprovatore(msg);
-  log(`[verifica approvatore] da: ${msg.from} -> autorizzato? ${autorizzato}`);
+  log(`[verifica approvatore] autorizzato? ${autorizzato}`);
   if (!autorizzato) return;
-  const testo = msg.body.trim();
-  const m = testo.match(/^(ok|salta|rigenera|testo|prova|stato)\b\s*(\d+)?\s*:?\s*([\s\S]*)$/i);
+
+  const m = body.match(/^(ok|salta|rigenera|testo|prova|stato)\b\s*(\d+)?\s*:?\s*([\s\S]*)$/i);
   if (!m) return;
   const [, comando, numero, resto] = m;
   const cmd = comando.toLowerCase();
@@ -241,7 +228,6 @@ client.on("message", async (msg) => {
     const giorno = stato[chiave];
 
     if (cmd === "prova") {
-      // "prova dani_19" → anteprima di prova per chiunque, non inviata nel gruppo
       const p = famiglia.perId.get(resto.trim());
       if (!p) return void avvisa(`Id sconosciuto. Esempi: ${famiglia.persone.slice(0, 5).map((x) => x.id).join(", ")}…`);
       const { testo: t, fonte } = await generaMessaggio(p, famiglia, oggi, config);
@@ -287,6 +273,6 @@ client.on("message", async (msg) => {
   } finally {
     occupato = false;
   }
-});
+}
 
-client.initialize();
+avvia();
