@@ -20,12 +20,16 @@ const client = new Client({
   authStrategy: new LocalAuth({ dataPath: path.join(root, ".wwebjs_auth") }),
   puppeteer: {
     headless: true,
+    protocolTimeout: 300_000,
     args: [
       "--no-sandbox",
       "--disable-setuid-sandbox",
       "--disable-dev-shm-usage",
       "--disable-accelerated-2d-canvas",
       "--disable-gpu",
+      "--disable-background-timer-throttling",
+      "--disable-backgrounding-occluded-windows",
+      "--disable-renderer-backgrounding",
     ],
     ...(process.env.PUPPETEER_EXECUTABLE_PATH ? { executablePath: process.env.PUPPETEER_EXECUTABLE_PATH } : {}),
   },
@@ -67,7 +71,28 @@ client.on("ready", async () => {
   log(`Pronto. Gruppo: "${g.name}". Modalità: ${config.modalita}. Invio alle ${config.ora} (${config.fusoOrario}).`);
   await tick();
   setInterval(tick, 60_000);
+  setInterval(controllaSalute, 30 * 60_000);
 });
+
+function esciSeBloccato(err) {
+  const msg = err?.message ?? String(err);
+  if (/timed out|ProtocolError|Target closed|Session closed|Execution context/i.test(msg)) {
+    log("Chromium/WhatsApp Web non risponde, riavvio processo:", msg);
+    process.exit(1);
+  }
+}
+
+async function controllaSalute() {
+  if (occupato || !gruppoId) return;
+  try {
+    await Promise.race([
+      client.getState(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("health check timed out")), 20_000)),
+    ]);
+  } catch (e) {
+    esciSeBloccato(e);
+  }
+}
 
 // ---------- invio ----------
 
@@ -81,7 +106,11 @@ async function inviaAlGruppo(p, testo) {
   log(`Inviato nel gruppo: ${p.id}`);
 }
 
-const avvisa = (testo) => client.sendMessage(approvatoreId, testo).catch((e) => log("Impossibile scrivere all'approvatore:", e.message));
+const avvisa = (testo) =>
+  client.sendMessage(approvatoreId, testo).catch((e) => {
+    log("Impossibile scrivere all'approvatore:", e.message);
+    esciSeBloccato(e);
+  });
 
 function anteprima(n, p, voce, totale) {
   const rif = totale > 1 ? ` ${n}` : "";
@@ -151,6 +180,7 @@ async function tick() {
     }
   } catch (e) {
     log("Errore nel ciclo:", e);
+    esciSeBloccato(e);
   } finally {
     occupato = false;
   }

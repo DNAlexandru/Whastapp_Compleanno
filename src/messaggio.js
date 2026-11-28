@@ -7,12 +7,23 @@ let ai;
 async function viaGemini(sistema, utente, config) {
   if (!process.env.GEMINI_API_KEY) throw new Error("GEMINI_API_KEY mancante nel file .env");
   ai ??= new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-  const r = await ai.models.generateContent({
-    model: config.modelloGemini,
-    contents: utente,
-    config: { systemInstruction: sistema, temperature: 0.9 },
-  });
-  return (r.text ?? "").trim();
+
+  const atteseMs = [5_000, 15_000];
+  for (let tentativo = 0; ; tentativo++) {
+    try {
+      const r = await ai.models.generateContent({
+        model: config.modelloGemini,
+        contents: utente,
+        config: { systemInstruction: sistema, temperature: 0.9 },
+      });
+      return (r.text ?? "").trim();
+    } catch (err) {
+      if (tentativo >= atteseMs.length) throw err;
+      const attesa = atteseMs[tentativo];
+      console.error(`[messaggio] Tentativo ${tentativo + 1} fallito (${err.message}), riprovo tra ${attesa / 1000}s...`);
+      await new Promise((r) => setTimeout(r, attesa));
+    }
+  }
 }
 
 function promptSistema(config) {
